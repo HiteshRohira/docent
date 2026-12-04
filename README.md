@@ -8,7 +8,9 @@ system fits together, and they map one-to-one onto Azure (see [infra/README.md](
 
 ## Demo
 
-A 40-second walkthrough: [docs/demo.mp4](docs/demo.mp4)
+https://github.com/user-attachments/assets/09999828-c0b8-46b5-a660-5871671df592
+
+Upload the sample handbook, ask a question, and open the cited pages. The file is also in [docs/demo.mp4](docs/demo.mp4).
 
 ## Architecture
 

@@ -1,0 +1,124 @@
+# Local environment. Each piece maps to an Azure service when deployed:
+#   postgres -> Azure Database for PostgreSQL (pgvector)   azurite -> Azure Blob Storage
+#   rabbitmq -> RabbitMQ container app                     services -> Azure Container Apps
+name: docent
+
+x-python-service: &python-service
+  build:
+    context: .
+    dockerfile: docker/python.Dockerfile
+  restart: unless-stopped
+  environment: &common-env
+    DATABASE_URL: postgresql+psycopg://docent:docent@postgres:5432/docent
+    RABBITMQ_URL: amqp://docent:docent@rabbitmq:5672//
+    INTERNAL_TOKEN: ${INTERNAL_TOKEN:-local-internal-token}
+    LOG_LEVEL: ${LOG_LEVEL:-INFO}
+  depends_on:
+    postgres: { condition: service_healthy }
+    rabbitmq: { condition: service_healthy }
+
+x-ingestion-env: &ingestion-env
+  <<: *common-env
+  # Azurite's well-known development account (not a secret).
+  AZURE_STORAGE_CONNECTION_STRING: ${AZURE_STORAGE_CONNECTION_STRING:-DefaultEndpointsProtocol=http;AccountName=devstoreaccount1;AccountKey=Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==;BlobEndpoint=http://azurite:10000/devstoreaccount1;}
+  DOCINTEL_ENDPOINT: ${DOCINTEL_ENDPOINT:-}
+  DOCINTEL_KEY: ${DOCINTEL_KEY:-}
+  EMBEDDINGS_BASE_URL: ${EMBEDDINGS_BASE_URL:-}
+  EMBEDDINGS_API_KEY: ${EMBEDDINGS_API_KEY:-}
+  EMBEDDINGS_MODEL: ${EMBEDDINGS_MODEL:-}
+
+services:
+  postgres:
+    image: pgvector/pgvector:pg17
+    environment:
+      POSTGRES_USER: docent
+      POSTGRES_PASSWORD: docent
+      POSTGRES_DB: docent
+    ports: ["5432:5432"]
+    volumes: [postgres-data:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U docent -d docent"]
+      interval: 3s
+      retries: 20
+
+  rabbitmq:
+    image: rabbitmq:4-management-alpine
+    environment:
+      RABBITMQ_DEFAULT_USER: docent
+      RABBITMQ_DEFAULT_PASS: docent
+    ports: ["5672:5672", "15672:15672"]  # 15672: management UI
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 5s
+      retries: 20
+
+  azurite:
+    image: mcr.microsoft.com/azure-storage/azurite:latest
+    command: azurite-blob --blobHost 0.0.0.0 --loose --skipApiVersionCheck --location /data
+    ports: ["10000:10000"]
+    volumes: [azurite-data:/data]
+
+  ingestion:
+    <<: *python-service
+    build: { context: ., dockerfile: docker/python.Dockerfile, args: { PACKAGE: docent-ingestion } }
+    image: docent-ingestion
+    command: ["uvicorn", "ingestion.main:app", "--host", "0.0.0.0", "--port", "8000"]
+    environment: *ingestion-env
+    depends_on:
+      postgres: { condition: service_healthy }
+      rabbitmq: { condition: service_healthy }
+      azurite: { condition: service_started }
+
+  ingestion-worker:
+    <<: *python-service
+    image: docent-ingestion
+    build: { context: ., dockerfile: docker/python.Dockerfile, args: { PACKAGE: docent-ingestion } }
+    command: ["celery", "-A", "ingestion.broker", "worker", "--loglevel", "INFO", "--concurrency", "2"]
+    environment: *ingestion-env
+    depends_on:
+      ingestion: { condition: service_started }
+
+  chat:
+    <<: *python-service
+    build: { context: ., dockerfile: docker/python.Dockerfile, args: { PACKAGE: docent-chat } }
+    image: docent-chat
+    command: ["uvicorn", "chat.main:app", "--host", "0.0.0.0", "--port", "8000"]
+    environment:
+      <<: *common-env
+      INGESTION_URL: http://ingestion:8000
+      LLM_BASE_URL: ${LLM_BASE_URL:-}
+      LLM_API_KEY: ${LLM_API_KEY:-}
+      LLM_MODEL: ${LLM_MODEL:-}
+      LLM_MAX_TOKENS_PARAM: ${LLM_MAX_TOKENS_PARAM:-max_tokens}
+
+  gateway:
+    <<: *python-service
+    build: { context: ., dockerfile: docker/python.Dockerfile, args: { PACKAGE: docent-gateway } }
+    image: docent-gateway
+    command: ["uvicorn", "gateway.main:app", "--host", "0.0.0.0", "--port", "8000", "--proxy-headers", "--forwarded-allow-ips", "*"]
+    ports: ["8000:8000"]
+    environment:
+      <<: *common-env
+      INGESTION_URL: http://ingestion:8000
+      CHAT_URL: http://chat:8000
+      AUTH_MODE: ${AUTH_MODE:-local}
+      ENTRA_TENANT_ID: ${ENTRA_TENANT_ID:-}
+      ENTRA_API_CLIENT_ID: ${ENTRA_API_CLIENT_ID:-}
+      ENTRA_SPA_CLIENT_ID: ${ENTRA_SPA_CLIENT_ID:-}
+    depends_on:
+      rabbitmq: { condition: service_healthy }
+      ingestion: { condition: service_started }
+      chat: { condition: service_started }
+
+  web:
+    build: ./frontend
+    image: docent-web
+    restart: unless-stopped
+    ports: ["8080:8080"]
+    environment:
+      GATEWAY_URL: http://gateway:8000
+    depends_on: [gateway]
+
+volumes:
+  postgres-data:
+  azurite-data:

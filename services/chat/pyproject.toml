@@ -1,0 +1,21 @@
+[project]
+name = "docent-chat"
+version = "0.1.0"
+description = "Chat service: conversations, retrieval-augmented answers and streaming."
+requires-python = ">=3.12"
+dependencies = [
+    "docent-common",
+    "uvicorn[standard]>=0.32",
+    "httpx>=0.28",
+    "openai>=1.60",
+]
+
+[tool.uv.sources]
+docent-common = { workspace = true }
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/chat"]

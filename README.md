@@ -1,0 +1,83 @@
+# Docent
+
+Ask questions about your PDFs. Every answer cites the page it came from, and clicking a
+citation opens the PDF with the passage highlighted.
+
+Docent is built as a few small services. That's deliberate: they show how a real distributed
+system fits together, and they map one-to-one onto Azure (see [infra/README.md](infra/README.md)).
+
+## Demo
+
+A 40-second walkthrough: [docs/demo.mp4](docs/demo.mp4)
+
+## Architecture
+
+```mermaid
+flowchart TB
+    browser["Browser<br/><small>React · Tailwind · shadcn</small>"]
+    entra(["Microsoft Entra ID<br/><small>optional sign-in</small>"])
+    web["web<br/><small>nginx: static app + /api proxy</small>"]
+    gateway["gateway<br/><small>FastAPI · auth · proxy · SSE</small>"]
+    ingestion["ingestion<br/><small>FastAPI · upload · search</small>"]
+    chat["chat<br/><small>FastAPI · RAG · streamed answers</small>"]
+    worker["ingestion-worker<br/><small>Celery: extract · OCR · chunk · embed</small>"]
+    rabbit[("RabbitMQ<br/><small>Celery broker + event exchange</small>")]
+    blob[("Blob Storage<br/><small>Azurite locally</small>")]
+    ai(["Azure AI (optional)<br/><small>Document Intelligence OCR<br/>Foundry embeddings + LLM</small>"])
+    pg[("PostgreSQL + pgvector<br/><small>one schema per service</small>")]
+
+    browser -- HTTPS --> web
+    browser -. sign-in .-> entra
+    web -- /api --> gateway
+    entra -. validates JWT .-> gateway
+    gateway -- "user identity + internal token" --> ingestion
+    gateway --> chat
+    chat -- /internal/search --> ingestion
+    ingestion -- store PDF --> blob
+    ingestion -- Celery job --> rabbit
+    rabbit -- jobs --> worker
+    worker -- progress events --> rabbit
+    rabbit -- "docent.events → live SSE" --> gateway
+    worker -- read PDF --> blob
+    worker -- OCR, embeddings --> ai
+    chat -- answers --> ai
+    ingestion --> pg
+    worker --> pg
+    chat --> pg
+```
+
+| Service            | Job                                                                                    |
+| ------------------ | -------------------------------------------------------------------------------------- |
+| `gateway`          | The only public API. Signs users in (Entra ID), forwards requests with the user's identity, streams live events. |
+| `ingestion`        | Uploads, document list, PDF download, search (full-text, plus vectors when embeddings are configured). |
+| `ingestion-worker` | Celery worker: extract text → OCR scanned pages → split into passages → embed → index. |
+| `chat`             | Conversations, retrieval and answers, streamed over SSE.                               |
+| `web`              | React app served by nginx, which also proxies `/api` to the gateway.                   |
+
+## Run it locally
+
+Needs Docker (Docker Desktop or Colima).
+
+```sh
+docker compose up -d --build
+open http://localhost:8080
+```
+
+Click **Try the sample handbook** (or drop in any PDF) and ask a question. With no Azure settings, the
+app runs fully offline: there's no sign-in, and the answers are automated responses that
+quote the best-matching passages. Copy `.env.example` to `.env` to connect Azure AI Foundry,
+Document Intelligence or Entra ID.
+
+Useful local URLs:
+
+- RabbitMQ management UI: http://localhost:15672 (docent / docent)
+- Gateway, called directly without nginx: http://localhost:8000/api/config
+
+## Develop
+
+```sh
+uv sync --all-packages           # Python workspace (libs/common + services/*)
+uv run pytest -q                 # tests
+uv run ruff check services libs  # lint
+cd frontend && pnpm install && pnpm dev   # Vite on :5173, proxies /api to the gateway on :8000
+```

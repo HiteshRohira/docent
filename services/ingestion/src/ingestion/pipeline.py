@@ -5,15 +5,17 @@ Steps: download from Blob Storage -> extract the text layer -> OCR scanned pages
 Progress is written to the database and published as events as the job goes.
 """
 
+import json
 import logging
 import time
 import uuid
-import zlib
 from collections.abc import Iterator
 from contextlib import contextmanager
+from functools import lru_cache
 
 import openai
 from azure.core.exceptions import ResourceNotFoundError, ServiceRequestError, ServiceResponseError
+from azure.storage.blob import BlobServiceClient
 from celery.exceptions import SoftTimeLimitExceeded
 from docent_common.db import use_entra_auth
 from sqlalchemy import Engine, create_engine, delete, text
@@ -27,8 +29,8 @@ from .models import Chunk, Document, DocumentStatus
 from .ocr import ocr_pages
 from .pdf_text import InvalidPdfError, extract_pages, needs_ocr
 from .schemas import DocumentOut
-from .settings import get_settings
-from .storage import blob_service
+from .settings import Settings, get_settings
+from .storage import blob_service, ocr_cache_name
 
 log = logging.getLogger(__name__)
 
@@ -54,7 +56,19 @@ def _get_engine() -> Engine:
     global _engine, _sessions
     if _engine is None:
         settings = get_settings()
-        _engine = create_engine(settings.database_url, pool_pre_ping=True, pool_size=3)
+        _engine = create_engine(
+            settings.database_url,
+            pool_pre_ping=True,
+            pool_size=3,
+            # The lock connection sits idle through OCR and embedding; keepalives stop
+            # cloud load balancers from dropping it.
+            connect_args={
+                "keepalives": 1,
+                "keepalives_idle": 30,
+                "keepalives_interval": 10,
+                "keepalives_count": 5,
+            },
+        )
         if settings.database_entra_auth:
             use_entra_auth(_engine)
         # expire_on_commit=False: reading the document after a commit must not open a new
@@ -69,6 +83,12 @@ def _session() -> Session:
     return _sessions()
 
 
+@lru_cache
+def _blobs() -> BlobServiceClient:
+    """One Blob Storage client (and credential) per worker process, reused across jobs."""
+    return blob_service(get_settings())
+
+
 class AlreadyRunning(Exception):
     """Another worker is processing this document right now."""
 
@@ -79,14 +99,21 @@ def document_lock(document_id: str) -> Iterator[None]:
 
     Uses its own autocommit connection, so no transaction stays open during the job.
     """
-    key = zlib.crc32(f"docent:document:{document_id}".encode())
+    # A signed 64-bit key from the document's UUID (advisory lock keys are bigint).
+    key = int.from_bytes(uuid.UUID(document_id).bytes[:8], "big", signed=True)
     with _get_engine().connect().execution_options(isolation_level="AUTOCOMMIT") as conn:
         if not conn.execute(text("SELECT pg_try_advisory_lock(:k)"), {"k": key}).scalar():
             raise AlreadyRunning(document_id)
         try:
             yield
         finally:
-            conn.execute(text("SELECT pg_advisory_unlock(:k)"), {"k": key})
+            try:
+                conn.execute(text("SELECT pg_advisory_unlock(:k)"), {"k": key})
+            except OperationalError:
+                # The connection dropped, which already released the lock. Don't let that
+                # replace the job's own result or error.
+                log.warning("Lock connection for %s was lost", document_id)
+                conn.invalidate()
 
 
 def _publish(doc: Document) -> None:
@@ -114,6 +141,28 @@ class ProgressReporter:
             _publish(self.doc)
 
 
+def ocr_with_cache(
+    settings: Settings, blob_name: str, data: bytes, pages: list[int]
+) -> dict[int, str]:
+    """OCR the pages once per document, even when the job is retried or redelivered.
+
+    OCR is billed per page, so the result is kept next to the PDF in Blob Storage and
+    reused by later attempts (e.g. after the embedding step failed).
+    """
+    cache = _blobs().get_blob_client(settings.blob_container, ocr_cache_name(blob_name))
+    try:
+        cached = json.loads(cache.download_blob().readall())
+        return {int(number): text for number, text in cached.items()}
+    except ResourceNotFoundError:
+        pass
+    texts = ocr_pages(settings, data, pages)
+    try:
+        cache.upload_blob(json.dumps(texts), overwrite=True)
+    except Exception:
+        log.warning("Couldn't cache OCR text for %s", blob_name, exc_info=True)
+    return texts
+
+
 def run(document_id: str) -> None:
     settings = get_settings()
     with _session() as session:
@@ -136,16 +185,18 @@ def run(document_id: str) -> None:
             force=True,
         )
 
-        blob = blob_service(settings).get_blob_client(settings.blob_container, doc.blob_name)
+        blob = _blobs().get_blob_client(settings.blob_container, doc.blob_name)
         data = blob.download_blob().readall()
-        pages = extract_pages(data)
+        pages = extract_pages(data, settings.max_pdf_pages)
         progress.update(page_count=len(pages), progress=0.25, force=True)
 
         scanned = [number for number, text in enumerate(pages, start=1) if needs_ocr(text)]
+        if settings.max_ocr_pages:
+            scanned = scanned[: settings.max_ocr_pages]
         ocr_count = 0
         if scanned and settings.ocr_enabled:
             progress.update(stage="ocr", progress=0.3, force=True)
-            for number, text in ocr_pages(settings, data, scanned).items():
+            for number, text in ocr_with_cache(settings, doc.blob_name, data, scanned).items():
                 if text and 0 < number <= len(pages):
                     pages[number - 1] = text
                     ocr_count += 1
@@ -195,16 +246,16 @@ def run(document_id: str) -> None:
         log.info("Indexed %s: %d pages, %d passages", doc.filename, len(pages), len(passages))
 
 
-def mark_failed(document_id: str, message: str) -> None:
+def mark_failed(document_id: str, message: str, *, retryable: bool = True) -> None:
     try:
-        _mark_failed(document_id, message)
+        _mark_failed(document_id, message, retryable)
     except Exception:
         # The database itself is down. The document stays "processing"; the retry endpoint
         # accepts documents stuck like that once they've been idle for a while.
         log.exception("Could not mark document %s as failed", document_id)
 
 
-def _mark_failed(document_id: str, message: str) -> None:
+def _mark_failed(document_id: str, message: str, retryable: bool) -> None:
     with _session() as session:
         doc = session.get(Document, uuid.UUID(document_id))
         if doc is None:
@@ -212,6 +263,7 @@ def _mark_failed(document_id: str, message: str) -> None:
         doc.status = DocumentStatus.FAILED
         doc.stage = None
         doc.error = message
+        doc.retryable = retryable
         session.commit()
         _publish(doc)
 
@@ -222,6 +274,9 @@ def process_document(self, document_id: str) -> None:  # type: ignore[no-untyped
         with document_lock(document_id):
             run(document_id)
     except AlreadyRunning:
+        if self.request.retries < self.max_retries:
+            # Possibly a manual retry while the old job is still winding down.
+            raise self.retry(countdown=60) from None
         log.info("Document %s is already being processed; dropping duplicate job", document_id)
     except SoftTimeLimitExceeded:
         mark_failed(document_id, "Processing took too long. Try again, or split the PDF.")
@@ -231,9 +286,13 @@ def process_document(self, document_id: str) -> None:  # type: ignore[no-untyped
             raise self.retry(exc=exc, countdown=5 * 2**self.request.retries) from exc
         mark_failed(document_id, "Processing failed after several attempts. Try again later.")
     except ResourceNotFoundError:
-        mark_failed(document_id, "The uploaded file is missing from storage. Upload it again.")
+        mark_failed(
+            document_id,
+            "The uploaded file is missing from storage. Upload it again.",
+            retryable=False,
+        )
     except InvalidPdfError as exc:
-        mark_failed(document_id, str(exc))
+        mark_failed(document_id, str(exc), retryable=False)
     except Exception:
         log.exception("Processing %s failed", document_id)
         mark_failed(document_id, "Something went wrong while processing this PDF.")

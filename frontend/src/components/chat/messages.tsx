@@ -53,19 +53,17 @@ const AnswerMarkdown = memo(function AnswerMarkdown({
         const match = href?.match(/^#cite-(\d+)$/)
         const source = match ? byNumber.get(Number(match[1])) : undefined
         if (source) return <CitationMarker source={source} />
-        return (
-          <a href={href} target="_blank" rel="noreferrer" className="text-brand underline underline-offset-2">
-            {children}
-          </a>
-        )
+        // Any other link came from document text (directly, or through the model), so it
+        // could be a planted phishing link: show its text, never a clickable link.
+        return <span>{children}</span>
       },
     }
   }, [sources])
 
   return (
     <div className="prose-answer text-[15px]" data-streaming={streaming || undefined}>
-      {/* No images: a malicious PDF could make the model write an image URL that leaks
-          data to another server the moment it renders. Links stay (they need a click). */}
+      {/* No images or links: a malicious PDF could make the model write an image URL that
+          leaks data the moment it renders, or a convincing phishing link. */}
       <Markdown remarkPlugins={[remarkGfm]} components={components} disallowedElements={['img']} unwrapDisallowed>
         {linkCitations(text, sources)}
       </Markdown>
@@ -159,7 +157,14 @@ export function AssistantMessage({ text, sources, status, phase, onRetry }: Assi
         ) : null}
 
         {status === 'stopped' && (
-          <p className="mt-2 text-xs text-muted-foreground">{text ? 'Stopped' : 'Stopped before answering'}</p>
+          <div className="mt-2 flex items-center gap-2 text-xs text-muted-foreground">
+            <span>{text ? 'Stopped' : 'Stopped before answering'}</span>
+            {onRetry && (
+              <Button size="xs" variant="outline" onClick={onRetry}>
+                <RotateCw /> Ask again
+              </Button>
+            )}
+          </div>
         )}
         {status === 'error' && (
           <div className="mt-2 flex items-center gap-2 text-sm text-destructive">
@@ -178,16 +183,6 @@ export function AssistantMessage({ text, sources, status, phase, onRetry }: Assi
             <SourceChips sources={cited} />
             {text && (
               <div className="ml-auto flex items-center opacity-100 transition-opacity duration-150 [@media(hover:hover)]:opacity-0 [@media(hover:hover)]:group-hover/answer:opacity-100 [@media(hover:hover)]:focus-within:opacity-100">
-                {status === 'stopped' && onRetry && (
-                  <Tooltip>
-                    <TooltipTrigger asChild>
-                      <Button size="icon-xs" variant="ghost" className="text-muted-foreground" aria-label="Ask again" onClick={onRetry}>
-                        <RotateCw />
-                      </Button>
-                    </TooltipTrigger>
-                    <TooltipContent>Ask again</TooltipContent>
-                  </Tooltip>
-                )}
                 <CopyButton text={text} />
               </div>
             )}
@@ -255,6 +250,22 @@ export function MessageList({ messages, stream, onRetry, footer }: MessageListPr
     return () => observer.disconnect()
   }, [])
 
+  // Tell screen readers when an answer finishes; the streamed text itself isn't announced
+  // token by token.
+  const live = useRef<HTMLParagraphElement>(null)
+  const wasStreaming = useRef(false)
+  const lastStatus = messages.at(-1)?.role === 'assistant' ? messages.at(-1)?.status : undefined
+  useEffect(() => {
+    if (stream) {
+      wasStreaming.current = true
+      return
+    }
+    if (!wasStreaming.current || !live.current) return
+    wasStreaming.current = false
+    live.current.textContent =
+      lastStatus === 'error' ? 'The answer failed.' : lastStatus === 'stopped' ? 'Answer stopped.' : 'Answer ready.'
+  }, [stream, lastStatus])
+
   const lastQuestion = (index: number): string | undefined => {
     for (let i = index - 1; i >= 0; i -= 1) if (messages[i].role === 'user') return messages[i].content
     return undefined
@@ -262,6 +273,7 @@ export function MessageList({ messages, stream, onRetry, footer }: MessageListPr
 
   return (
     <div className="relative min-h-0 flex-1">
+      <p ref={live} className="sr-only" aria-live="polite" />
       <div
         ref={scroller}
         onScroll={(event) => {

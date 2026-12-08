@@ -12,6 +12,8 @@ export function useConversations() {
   return useQuery({
     queryKey: conversationsKey,
     queryFn: () => api<Conversation[]>('/conversations'),
+    // Keep trying in the background after a failed load, so the list recovers by itself.
+    refetchInterval: (query) => (query.state.status === 'error' ? 15_000 : false),
     select: (list) => (pendingDeletes.size ? list.filter((c) => !pendingDeletes.has(c.id)) : list),
   })
 }
@@ -119,7 +121,7 @@ export function useDeleteConversation() {
         },
         commit: async () => {
           try {
-            await api<void>(`/conversations/${conversation.id}`, { method: 'DELETE' })
+            await api<void>(`/conversations/${conversation.id}`, { method: 'DELETE', keepalive: true })
             pendingDeletes.delete(conversation.id)
             queryClient.removeQueries({ queryKey: conversationKey(conversation.id) })
           } catch (error) {

@@ -1,4 +1,5 @@
-FROM node:24-alpine AS build
+# Static files are the same on every CPU, so build them natively even for an amd64 image.
+FROM --platform=$BUILDPLATFORM node:24-alpine AS build
 WORKDIR /app
 RUN corepack enable
 COPY package.json pnpm-lock.yaml ./

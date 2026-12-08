@@ -130,7 +130,7 @@ function ConversationRow({
 }
 
 export function ConversationList() {
-  const { data: conversations, isPending } = useConversations()
+  const { data: conversations, isPending, isError, refetch } = useConversations()
   const { conversationId } = useParams()
   const navigate = useNavigate()
   const remove = useDeleteConversation()
@@ -152,6 +152,13 @@ export function ConversationList() {
           <Skeleton className="h-3.5 w-4/5" />
           <Skeleton className="h-3.5 w-3/5" />
           <Skeleton className="h-3.5 w-2/3" />
+        </div>
+      ) : isError && !conversations ? (
+        <div className="px-2 py-1 text-xs text-muted-foreground">
+          Couldn&apos;t load chats.{' '}
+          <button type="button" className="font-medium text-foreground underline" onClick={() => void refetch()}>
+            Retry
+          </button>
         </div>
       ) : !conversations?.length ? (
         <p className="px-2 py-1 text-xs text-muted-foreground">

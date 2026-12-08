@@ -39,7 +39,7 @@ export function UserMenu() {
           type="button"
           className="pressable flex w-full items-center gap-2.5 rounded-lg p-1.5 text-left outline-none hover:bg-sidebar-accent focus-visible:ring-2 focus-visible:ring-ring/50 data-[state=open]:bg-sidebar-accent"
         >
-          <Avatar className="size-8">
+          <Avatar className="size-8" aria-hidden="true">
             <AvatarFallback className="bg-brand-soft text-xs font-medium text-brand">
               {initials(name || 'You')}
             </AvatarFallback>

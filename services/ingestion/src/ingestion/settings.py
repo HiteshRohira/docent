@@ -11,6 +11,11 @@ class Settings(CommonSettings):
     blob_container: str = "documents"
     max_upload_mb: int = 50
 
+    # Spending guards for the paid AI services. 0 turns a limit off.
+    max_pdf_pages: int = 300  # longer PDFs are rejected before any OCR or embedding
+    max_ocr_pages: int = 50  # scanned pages OCR'd per document; the rest stay unreadable
+    daily_upload_limit: int = 50  # uploads per user per rolling 24 hours
+
     # Azure AI Document Intelligence, used only for pages without a text layer
     # (scanned pages). Leave empty to skip OCR.
     docintel_endpoint: str = ""

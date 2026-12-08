@@ -1,4 +1,3 @@
-import { useQueryClient } from '@tanstack/react-query'
 import {
   AlertTriangle,
   FileText,
@@ -11,9 +10,8 @@ import {
   Upload,
 } from 'lucide-react'
 import { AnimatePresence, motion } from 'motion/react'
-import { useRef } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useNavigate } from 'react-router'
-import { toast } from 'sonner'
 import { Button } from '@/components/ui/button'
 import {
   DropdownMenu,
@@ -24,7 +22,6 @@ import {
 } from '@/components/ui/dropdown-menu'
 import { Skeleton } from '@/components/ui/skeleton'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
-import { createConversation } from '@/hooks/use-conversations'
 import {
   useDeleteDocument,
   useDocuments,
@@ -96,7 +93,8 @@ function UploadRow({ upload }: { upload: PendingUpload }) {
 }
 
 // Matches the server: a job with no progress for this long was lost and can be retried.
-const STUCK_AFTER_MS = 15 * 60 * 1000
+// Matches the ingestion service's STUCK_AFTER.
+const STUCK_AFTER_MS = 20 * 60 * 1000
 
 function isStuck(doc: DocumentInfo): boolean {
   const busy = doc.status === 'queued' || doc.status === 'processing'
@@ -114,14 +112,15 @@ function subtitle(doc: DocumentInfo): string {
 }
 
 function DocumentRow({ doc, onDelete }: { doc: DocumentInfo; onDelete: (doc: DocumentInfo) => void }) {
-  const queryClient = useQueryClient()
   const navigate = useNavigate()
   const retry = useRetryDocument()
   const viewer = useViewer()
   const stuck = isStuck(doc)
   const busy = (doc.status === 'queued' || doc.status === 'processing') && !stuck
   const ready = doc.status === 'ready'
-  const retryable = doc.status === 'failed' || stuck
+  const failed = doc.status === 'failed' || stuck
+  // Some failures would only repeat (password-protected, too many pages, not a PDF).
+  const retryable = stuck || (doc.status === 'failed' && doc.retryable !== false)
   const active = viewer?.documentId === doc.id
 
   const open = () => {
@@ -130,14 +129,9 @@ function DocumentRow({ doc, onDelete }: { doc: DocumentInfo; onDelete: (doc: Doc
     setMobileNavOpen(false)
   }
 
-  const askAbout = async () => {
-    try {
-      const conversation = await createConversation(queryClient, [doc.id])
-      setMobileNavOpen(false)
-      navigate(`/c/${conversation.id}`)
-    } catch (error) {
-      toast.error("Couldn't start a chat", { description: (error as Error).message })
-    }
+  const askAbout = () => {
+    setMobileNavOpen(false)
+    navigate('/', { state: { scope: [doc.id] } })
   }
 
   return (
@@ -148,25 +142,31 @@ function DocumentRow({ doc, onDelete }: { doc: DocumentInfo; onDelete: (doc: Doc
         active && 'bg-sidebar-accent',
       )}
     >
+      {/* aria-disabled rather than disabled, so hovering still shows the full name and status
+          (the text on top of this button doesn't take the pointer). */}
       <button
         type="button"
         onClick={open}
-        disabled={!ready}
-        aria-label={ready ? `Open ${doc.filename}` : doc.filename}
-        className="absolute inset-0 rounded-lg outline-none focus-visible:ring-2 focus-visible:ring-ring/50 disabled:cursor-default"
+        aria-disabled={!ready}
+        aria-label={ready ? `Open ${doc.filename}` : `${doc.filename}: ${subtitle(doc)}`}
+        title={`${doc.filename}\n${subtitle(doc)}`}
+        className={cn(
+          'absolute inset-0 rounded-lg outline-none focus-visible:ring-2 focus-visible:ring-ring/50',
+          !ready && 'cursor-default',
+        )}
       />
-      <StatusIcon state={busy ? 'busy' : retryable ? 'failed' : 'ready'} />
+      <StatusIcon state={busy ? 'busy' : failed ? 'failed' : 'ready'} />
       <div className="pointer-events-none min-w-0 flex-1">
-        <p className="truncate text-sm" title={doc.filename}>
+        <p className="truncate text-sm">
           {displayName(doc.filename)}
         </p>
         <p
           className={cn(
             'text-xs tabular-nums',
-            retryable || doc.unreadable_page_count > 0 ? 'line-clamp-2' : 'truncate',
-            retryable ? 'text-destructive' : 'text-muted-foreground',
+            // Errors say what to do next, so show them whole.
+            failed ? 'break-words' : doc.unreadable_page_count > 0 ? 'line-clamp-2' : 'truncate',
+            failed ? 'text-destructive' : 'text-muted-foreground',
           )}
-          title={subtitle(doc)}
         >
           {subtitle(doc)}
           {ready && doc.unreadable_page_count > 0 && (
@@ -187,7 +187,7 @@ function DocumentRow({ doc, onDelete }: { doc: DocumentInfo; onDelete: (doc: Doc
               className="relative"
               disabled={retry.isPending}
               onClick={() => retry.mutate(doc)}
-              aria-label="Try again"
+              aria-label={`Try ${doc.filename} again`}
             >
               <RotateCw />
             </Button>
@@ -207,7 +207,7 @@ function DocumentRow({ doc, onDelete }: { doc: DocumentInfo; onDelete: (doc: Doc
           </Button>
         </DropdownMenuTrigger>
         <DropdownMenuContent align="end" className="w-52">
-          <DropdownMenuItem disabled={!ready} onSelect={() => void askAbout()}>
+          <DropdownMenuItem disabled={!ready} onSelect={askAbout}>
             <MessageSquarePlus /> Ask about this document
           </DropdownMenuItem>
           <DropdownMenuItem disabled={!ready} onSelect={open}>
@@ -250,7 +250,12 @@ export function UploadButton({ children, className }: { children?: React.ReactNo
               size="icon-xs"
               variant="ghost"
               aria-label="Add PDFs"
-              onClick={() => input.current?.click()}
+              onClick={(event) => {
+                // Focus comes back here when the file picker closes; without this the
+                // tooltip reopens and stays up.
+                event.currentTarget.blur()
+                input.current?.click()
+              }}
             >
               <Plus />
             </Button>
@@ -272,12 +277,27 @@ export function DocumentList() {
       if (viewer?.documentId === doc.id) closeViewer()
     })
   const count = documents?.length ?? 0
+  // Re-render every half minute while anything is in progress, so a job that stalls flips
+  // to "Stalled. Try again" without a reload.
+  const busy = documents?.some((d) => d.status === 'queued' || d.status === 'processing')
+  const [, setTick] = useState(0)
+  useEffect(() => {
+    if (!busy) return
+    const timer = setInterval(() => setTick((n) => n + 1), 30_000)
+    return () => clearInterval(timer)
+  }, [busy])
 
   return (
     <section aria-labelledby="documents-heading" className="px-2">
       <div className="flex h-8 items-center justify-between px-2">
         <h2 id="documents-heading" className="text-xs font-medium text-muted-foreground">
-          Documents{count > 0 && <span className="ml-1.5 tabular-nums opacity-70">{count}</span>}
+          Documents
+          {count > 0 && (
+            <span className="ml-1.5 tabular-nums opacity-70">
+              <span className="sr-only"> </span>
+              {count}
+            </span>
+          )}
         </h2>
         <UploadButton />
       </div>

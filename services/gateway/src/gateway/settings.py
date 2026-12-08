@@ -21,6 +21,8 @@ class Settings(CommonSettings):
     entra_spa_client_id: str = ""
     # Largest request body the gateway forwards (uploads), checked before streaming it.
     max_request_mb: int = 55
+    # The ingestion service's PDF size limit, shown by the web app before it uploads.
+    max_upload_mb: int = 50
 
     @model_validator(mode="after")
     def _check_auth(self) -> Self:

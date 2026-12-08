@@ -59,3 +59,15 @@ class Message(Base):
     )
 
     conversation: Mapped[Conversation] = relationship(back_populates="messages")
+
+
+class UsageEvent(Base):
+    """One row per question, for the daily limit. Kept apart from the messages themselves,
+    so deleting a chat doesn't give the allowance back."""
+
+    __tablename__ = "usage_events"
+    __table_args__ = (Index("ix_usage_events_owner_created", "owner_id", "created_at"),)
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    owner_id: Mapped[str] = mapped_column(String(128))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())

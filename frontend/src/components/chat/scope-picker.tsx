@@ -20,8 +20,9 @@ interface ScopePickerProps {
 }
 
 export function scopeLabel(ids: string[], names: Map<string, string>): string {
+  if (ids.length === 0) return 'All documents'
   const known = ids.filter((id) => names.has(id))
-  if (known.length === 0) return 'All documents'
+  if (known.length === 0) return names.size ? 'Deleted document' : 'All documents'
   if (known.length === 1) return displayName(names.get(known[0]) ?? '')
   return `${known.length} documents`
 }
@@ -34,11 +35,14 @@ export function ScopePicker({ value, onChange, align = 'start', className }: Sco
   const ready = (documents ?? []).filter((d) => d.status === 'ready')
   const names = new Map((documents ?? []).map((d) => [d.id, d.filename]))
   const selected = new Set(value.filter((id) => names.has(id)))
-  const all = selected.size === 0
+  // Only an empty scope means everything. A chat scoped to documents that were since
+  // deleted searches nothing until the scope is changed, so it must not look like "All".
+  const all = value.length === 0
+  const orphaned = !all && selected.size === 0 && names.size > 0
 
   const toggle = (id: string) => {
     // From "all", picking a document narrows the scope to just that one.
-    const next = all ? new Set<string>() : new Set(selected)
+    const next = all || orphaned ? new Set<string>() : new Set(selected)
     if (!all && next.has(id)) next.delete(id)
     else next.add(id)
     // Selecting every document (or none) means "all", which stays right as new PDFs arrive.
@@ -51,7 +55,7 @@ export function ScopePicker({ value, onChange, align = 'start', className }: Sco
         <button
           type="button"
           className={cn(
-            'pressable inline-flex h-7 max-w-[240px] items-center gap-1.5 rounded-full border bg-background px-2.5 text-xs font-medium text-muted-foreground outline-none hover:bg-muted hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/50 data-[state=open]:bg-muted data-[state=open]:text-foreground',
+            'pressable inline-flex h-7 max-w-[45vw] items-center sm:max-w-[240px] gap-1.5 rounded-full border bg-background px-2.5 text-xs font-medium text-muted-foreground outline-none hover:bg-muted hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/50 data-[state=open]:bg-muted data-[state=open]:text-foreground',
             className,
           )}
           aria-label={`Answer from: ${scopeLabel(value, names)}. Change`}

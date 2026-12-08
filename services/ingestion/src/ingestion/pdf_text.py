@@ -26,12 +26,19 @@ def normalize_text(text: str) -> str:
     return text.strip()
 
 
-def extract_pages(data: bytes) -> list[str]:
-    """Return the text layer of every page (empty string for image-only pages)."""
+def extract_pages(data: bytes, max_pages: int = 0) -> list[str]:
+    """Return the text layer of every page (empty string for image-only pages).
+
+    With max_pages, longer PDFs are rejected before any text is extracted.
+    """
     try:
         reader = PdfReader(io.BytesIO(data))
         if reader.is_encrypted and not reader.decrypt(""):
             raise InvalidPdfError("This PDF is password-protected")
+        if max_pages and len(reader.pages) > max_pages:
+            raise InvalidPdfError(
+                f"This PDF has {len(reader.pages)} pages. Docent reads up to {max_pages}."
+            )
         pages = [normalize_text(page.extract_text() or "") for page in reader.pages]
         return strip_repeated_lines(pages)
     except InvalidPdfError:
@@ -40,8 +47,22 @@ def extract_pages(data: bytes) -> list[str]:
         raise InvalidPdfError("The file could not be read as a PDF") from exc
 
 
-def _line_key(line: str) -> str:
-    return re.sub(r"\d+", "#", line.strip().lower())
+# A page number, once `_line_keys` has replaced it with "#": "Page #", "p. #", "# of 12",
+# "# / 12", or a number on its own like "- # -".
+PAGE_NUMBER = re.compile(r"\bp(?:age|g)?\.?\s*#|#\s*(?:of|/)\s*\d+|^[\W_]*#[\W_]*$")
+
+
+def _line_keys(line: str) -> set[str]:
+    """How edge lines are compared: exactly, or with a page number masked. So "Handbook 2026
+    Page 3" matches "Handbook 2026 Page 4" and "3 of 6" matches "4 of 6", but "Step 3: check
+    the valve" never matches "Step 4: check the valve", which is content, not a header."""
+    line = line.strip().lower()
+    keys = {line}
+    for m in re.finditer(r"\d+", line):
+        masked = line[: m.start()] + "#" + line[m.end() :]
+        if PAGE_NUMBER.search(masked):
+            keys.add(masked)
+    return keys
 
 
 def strip_repeated_lines(
@@ -50,8 +71,8 @@ def strip_repeated_lines(
     """Remove running headers and footers: edge lines that repeat on most pages.
 
     Only the first and last `edge_lines` lines of each page are candidates, and digits are
-    ignored when comparing, so "Page 3" and "Page 4" count as the same footer while body
-    text that happens to repeat is left alone.
+    compared as described in `_line_keys`, so "Page 3" and "Page 4" count as the same footer
+    while body text that happens to repeat is left alone.
     """
     if len(pages) < min_pages:
         return pages
@@ -66,7 +87,7 @@ def strip_repeated_lines(
 
     counts: dict[str, int] = {}
     for text in pages:
-        for key in {_line_key(line) for _, line in edges(text)}:
+        for key in {key for _, line in edges(text) for key in _line_keys(line)}:
             counts[key] = counts.get(key, 0) + 1
     threshold = max(min_pages, int(len(pages) * share))
     repeated = {key for key, count in counts.items() if count >= threshold and len(key) < 120}
@@ -76,7 +97,7 @@ def strip_repeated_lines(
     cleaned = []
     for text in pages:
         lines = [line for line in text.split("\n") if line.strip()]
-        drop = {i for i, line in edges(text) if _line_key(line) in repeated}
+        drop = {i for i, line in edges(text) if _line_keys(line) & repeated}
         cleaned.append("\n".join(line for i, line in enumerate(lines) if i not in drop).strip())
     return cleaned
 

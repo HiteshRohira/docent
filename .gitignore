@@ -16,3 +16,6 @@ skills-lock.json
 .env.*
 !.env.example
 *.log
+
+# Generated names and passwords from infra/deploy.sh
+infra/.deploy.env

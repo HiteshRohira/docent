@@ -69,9 +69,16 @@ class EventHub:
 
     @staticmethod
     def _deliver(queue: asyncio.Queue[dict[str, Any]], event: dict[str, Any]) -> None:
-        if queue.full():  # a stalled browser shouldn't hold everyone back
-            queue.get_nowait()
+        if queue.full():
+            # A stalled browser shouldn't hold everyone back. It has missed events now,
+            # so replace its backlog with one "refetch everything" event.
+            while not queue.empty():
+                queue.get_nowait()
+            event = {"type": "resync"}
         queue.put_nowait(event)
+
+    def subscriber_count(self, owner_id: str) -> int:
+        return len(self._subscribers.get(owner_id, ()))
 
     async def _on_message(self, message: AbstractIncomingMessage) -> None:
         async with message.process():

@@ -3,6 +3,8 @@ import { createStore, useStore } from './store'
 export interface ViewerTarget {
   documentId: string
   page: number
+  /** The file's name, for when the document is no longer in the library. */
+  filename?: string
   /** Passage to highlight on the page (the cited text). */
   highlight?: string
   /** Changes on every open, so re-opening the same citation scrolls to it again. */

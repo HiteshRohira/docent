@@ -1,5 +1,6 @@
 import { useQueryClient } from '@tanstack/react-query'
 import { ArrowUpRight, FileText } from 'lucide-react'
+import { useRef, useState, type MouseEvent, type ReactElement } from 'react'
 import { HoverCard, HoverCardContent, HoverCardTrigger } from '@/components/ui/hover-card'
 import { displayName } from '@/lib/format'
 import { prefetchPdf } from '@/lib/pdf'
@@ -8,7 +9,12 @@ import { openViewer } from '@/lib/ui-state'
 import { cn } from '@/lib/utils'
 
 export function openSource(source: Source) {
-  openViewer({ documentId: source.document_id, page: source.page, highlight: source.content })
+  openViewer({
+    documentId: source.document_id,
+    page: source.page,
+    highlight: source.content,
+    filename: source.filename,
+  })
 }
 
 /** Handlers that start loading the PDF the moment a source is hovered or focused. */
@@ -18,30 +24,65 @@ function usePrefetch(source: Source) {
   return { onPointerEnter: prefetch, onFocus: prefetch }
 }
 
-/** Inline [n] marker. Hover (mouse) previews the passage; click opens the page. */
+/**
+ * Hover (or keyboard focus) previews the passage; clicking opens the page. Controlled, so
+ * that opening the page also closes the preview: otherwise the still-focused trigger keeps
+ * it open on top of the viewer, and Escape closes the preview instead of the viewer.
+ */
+function SourcePreviewCard({
+  source,
+  openDelay,
+  children,
+}: {
+  source: Source
+  openDelay: number
+  children: (open: (event?: MouseEvent<HTMLElement>) => void) => ReactElement
+}) {
+  const [isOpen, setIsOpen] = useState(false)
+  // The click also focuses the trigger and hovers it, and both start Radix's open timer;
+  // ignore those for a moment so the preview doesn't come back over the viewer.
+  const quietUntil = useRef(0)
+  const open = (event?: MouseEvent<HTMLElement>) => {
+    quietUntil.current = Date.now() + 800
+    setIsOpen(false)
+    event?.currentTarget.blur()
+    openSource(source)
+  }
+  const onOpenChange = (next: boolean) => {
+    if (next && Date.now() < quietUntil.current) return
+    setIsOpen(next)
+  }
+  return (
+    <HoverCard open={isOpen} onOpenChange={onOpenChange} openDelay={openDelay} closeDelay={80}>
+      <HoverCardTrigger asChild>{children(open)}</HoverCardTrigger>
+      <HoverCardContent side="top" align="start" className="w-80 p-0">
+        <SourcePreview source={source} onOpen={() => open()} />
+      </HoverCardContent>
+    </HoverCard>
+  )
+}
+
+/** Inline [n] marker. */
 export function CitationMarker({ source }: { source: Source }) {
   const prefetch = usePrefetch(source)
   return (
-    <HoverCard openDelay={120} closeDelay={80}>
-      <HoverCardTrigger asChild>
+    <SourcePreviewCard source={source} openDelay={120}>
+      {(open) => (
         <button
           type="button"
-          onClick={() => openSource(source)}
+          onClick={open}
           {...prefetch}
           aria-label={`Source ${source.n}: ${source.filename}, page ${source.page}`}
           className="pressable touch-target mx-0.5 inline-flex h-[18px] min-w-[18px] translate-y-[-1px] items-center justify-center rounded-[5px] bg-brand-soft px-1 align-middle text-[11px] font-semibold text-brand tabular-nums outline-none hover:bg-brand hover:text-brand-foreground focus-visible:ring-2 focus-visible:ring-brand/40"
         >
           {source.n}
         </button>
-      </HoverCardTrigger>
-      <HoverCardContent side="top" align="start" className="w-80 p-0">
-        <SourcePreview source={source} />
-      </HoverCardContent>
-    </HoverCard>
+      )}
+    </SourcePreviewCard>
   )
 }
 
-function SourcePreview({ source }: { source: Source }) {
+function SourcePreview({ source, onOpen }: { source: Source; onOpen: () => void }) {
   return (
     <div className="text-sm">
       <div className="flex items-center gap-2 border-b px-3 py-2">
@@ -54,7 +95,7 @@ function SourcePreview({ source }: { source: Source }) {
       </p>
       <button
         type="button"
-        onClick={() => openSource(source)}
+        onClick={onOpen}
         className="flex w-full items-center gap-1 border-t px-3 py-2 text-xs font-medium text-brand hover:bg-muted/60"
       >
         Open page {source.page} <ArrowUpRight className="size-3.5" />
@@ -93,11 +134,11 @@ export function SourceChips({ sources, className }: { sources: Source[]; classNa
 function SourceChip({ source }: { source: Source }) {
   const prefetch = usePrefetch(source)
   return (
-    <HoverCard openDelay={250} closeDelay={80}>
-      <HoverCardTrigger asChild>
+    <SourcePreviewCard source={source} openDelay={250}>
+      {(open) => (
         <button
           type="button"
-          onClick={() => openSource(source)}
+          onClick={open}
           {...prefetch}
           aria-label={`Source ${source.n}: ${source.filename}, page ${source.page}`}
           className="pressable touch-target inline-flex h-6 items-center gap-1 rounded-full px-1.5 tabular-nums outline-none hover:bg-muted hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/50"
@@ -107,10 +148,7 @@ function SourceChip({ source }: { source: Source }) {
           </span>
           p. {source.page}
         </button>
-      </HoverCardTrigger>
-      <HoverCardContent side="top" align="start" className="w-80 p-0">
-        <SourcePreview source={source} />
-      </HoverCardContent>
-    </HoverCard>
+      )}
+    </SourcePreviewCard>
   )
 }

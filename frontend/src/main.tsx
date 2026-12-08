@@ -12,6 +12,7 @@ import { TooltipProvider } from './components/ui/tooltip'
 import { ApiError } from './lib/api'
 import { initAuth, type AuthState } from './lib/auth'
 import type { AppConfig } from './lib/types'
+import { setMaxUploadMb } from './lib/upload'
 import './index.css'
 
 const queryClient = new QueryClient({
@@ -33,7 +34,7 @@ function Providers({ auth, children }: { auth: AuthState; children: ReactNode })
             {/* After one tooltip opens, neighbours open instantly (skipDelayDuration). */}
             <TooltipProvider delayDuration={500} skipDelayDuration={300}>
               {children}
-              <Toaster position="bottom-right" />
+              <Toaster position="top-center" />
             </TooltipProvider>
           </MotionConfig>
         </QueryClientProvider>
@@ -106,6 +107,32 @@ function Unavailable({ onRetry }: { onRetry: () => void }) {
   )
 }
 
+// Back from the Microsoft sign-in page restores this page from the back/forward cache,
+// frozen mid-redirect ("Redirecting…"). Load it fresh instead.
+window.addEventListener('pageshow', (event) => {
+  if (event.persisted) window.location.reload()
+})
+
+// After a deploy, an open tab asks for code split into files that no longer exist (the
+// PDF viewer). Reload once to pick up the new version instead of showing an error.
+window.addEventListener('vite:preloadError', (event) => {
+  try {
+    if (sessionStorage.getItem('docent:reloaded-for-update')) return
+    sessionStorage.setItem('docent:reloaded-for-update', '1')
+  } catch {
+    return
+  }
+  event.preventDefault()
+  window.location.reload()
+})
+window.setTimeout(() => {
+  try {
+    sessionStorage.removeItem('docent:reloaded-for-update')
+  } catch {
+    // Storage blocked: nothing to clean up.
+  }
+}, 30_000)
+
 const root = createRoot(document.getElementById('root')!)
 
 async function boot() {
@@ -115,6 +142,7 @@ async function boot() {
     const response = await fetch('/api/config')
     if (!response.ok) throw new Error(String(response.status))
     config = (await response.json()) as AppConfig
+    setMaxUploadMb(config.max_upload_mb)
     auth = await initAuth(config)
   } catch {
     root.render(

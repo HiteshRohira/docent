@@ -35,13 +35,18 @@ def create_sessionmaker(engine: AsyncEngine) -> async_sessionmaker:
 
 
 async def ensure_schema(
-    engine: AsyncEngine, metadata: MetaData, *, extensions: tuple[str, ...] = ()
+    engine: AsyncEngine,
+    metadata: MetaData,
+    *,
+    extensions: tuple[str, ...] = (),
+    upgrades: tuple[str, ...] = (),
 ) -> None:
     """Create this service's schema and tables if they don't exist.
 
     Every service owns one Postgres schema in the shared database and never touches
     another service's tables. An advisory lock keeps two replicas starting at the same
-    time from racing each other.
+    time from racing each other. `upgrades` are idempotent statements (like ADD COLUMN IF
+    NOT EXISTS) for columns added after a table was first created.
     """
     schema = metadata.schema
     assert schema, "service metadata must declare its own schema"
@@ -52,3 +57,5 @@ async def ensure_schema(
             await conn.execute(text(f'CREATE EXTENSION IF NOT EXISTS "{extension}"'))
         await conn.execute(text(f'CREATE SCHEMA IF NOT EXISTS "{schema}"'))
         await conn.run_sync(metadata.create_all)
+        for statement in upgrades:
+            await conn.execute(text(statement))

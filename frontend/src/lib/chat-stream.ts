@@ -19,7 +19,7 @@ export interface ActiveStream {
   assistantId: string
   text: string
   sources: Source[]
-  mode: 'relevant' | 'overview' | null
+  mode: 'relevant' | 'overview' | 'fallback' | null
   phase: StreamPhase
   startedAt: number
   controller: AbortController
@@ -62,6 +62,29 @@ export function stopStream(conversationId: string) {
   if (!stream) return
   update(conversationId, { phase: 'stopping' })
   stream.controller.abort()
+}
+
+// Questions the server never received (offline, service down, daily limit), waiting to be
+// put back into that chat's composer so the user doesn't have to retype them.
+const unsent = new Map<string, string>()
+const UNSENT_EVENT = 'docent:unsent'
+
+/** Take back a question that couldn't be sent to this chat, if there is one. */
+export function takeUnsent(conversationId: string): string | undefined {
+  const question = unsent.get(conversationId)
+  unsent.delete(conversationId)
+  return question
+}
+
+/** Calls `onUnsent` whenever a question to this chat fails to send. */
+export function onUnsent(conversationId: string, onUnsent: (question: string) => void): () => void {
+  const listener = (event: Event) => {
+    if ((event as CustomEvent<string>).detail !== conversationId) return
+    const question = takeUnsent(conversationId)
+    if (question) onUnsent(question)
+  }
+  window.addEventListener(UNSENT_EVENT, listener)
+  return () => window.removeEventListener(UNSENT_EVENT, listener)
 }
 
 /** Send a question and stream the answer into the conversation cache. */
@@ -151,12 +174,40 @@ export async function sendMessage(queryClient: QueryClient, conversationId: stri
   } catch (error) {
     cancelAnimationFrame(frame)
     if ((error as Error).name !== 'AbortError') {
-      toast.error("Couldn't get an answer", { description: (error as Error).message })
+      toast.error(userMessage ? "Couldn't finish the answer" : "Couldn't send your question", {
+        description: (error as Error).message,
+      })
+      if (!userMessage) {
+        unsent.set(conversationId, question)
+        window.dispatchEvent(new CustomEvent(UNSENT_EVENT, { detail: conversationId }))
+      }
     }
   } finally {
     if (!finished) {
-      // Stopped or failed mid-way: the server saved what it had, so reload the thread.
-      await queryClient.invalidateQueries({ queryKey: conversationKey(conversationId) })
+      // Stopped or failed mid-way. The server saves what it had, but may not have finished
+      // saving yet: show the partial answer now, then reload the thread a moment later.
+      const stream = streams.get()[conversationId]
+      if (userMessage && stream) {
+        const text = stream.text + pending
+        appendMessages(queryClient, conversationId, [
+          userMessage,
+          ...(text
+            ? [
+                {
+                  id: stream.assistantId,
+                  role: 'assistant' as const,
+                  content: text,
+                  citations: stream.sources,
+                  status: 'stopped' as const,
+                  created_at: new Date().toISOString(),
+                },
+              ]
+            : []),
+        ])
+      }
+      setTimeout(() => {
+        void queryClient.invalidateQueries({ queryKey: conversationKey(conversationId) })
+      }, 800)
     }
     clear(conversationId)
   }

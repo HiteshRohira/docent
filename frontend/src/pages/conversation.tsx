@@ -10,7 +10,7 @@ import { Button } from '@/components/ui/button'
 import { Skeleton } from '@/components/ui/skeleton'
 import { useConversation, useUpdateConversation } from '@/hooks/use-conversations'
 import { ApiError } from '@/lib/api'
-import { sendMessage, stopStream, useActiveStream } from '@/lib/chat-stream'
+import { onUnsent, sendMessage, stopStream, takeUnsent, useActiveStream } from '@/lib/chat-stream'
 import { isMac, isTyping } from '@/lib/keys'
 
 function ThreadSkeleton() {
@@ -32,13 +32,21 @@ function ThreadSkeleton() {
 export function ConversationPage() {
   const { conversationId = '' } = useParams()
   const queryClient = useQueryClient()
-  const { data: conversation, isPending, error } = useConversation(conversationId)
+  const { data: conversation, isPending, error, refetch, isRefetching } = useConversation(conversationId)
   const stream = useActiveStream(conversationId)
   const update = useUpdateConversation()
   const composer = useRef<ComposerHandle>(null)
 
   useEffect(() => {
     composer.current?.focus()
+  }, [conversationId])
+
+  // A question that failed to send goes back into the composer, ready to try again.
+  useEffect(() => {
+    const restore = (question: string) => composer.current?.setValue(question)
+    const waiting = takeUnsent(conversationId)
+    if (waiting) restore(waiting)
+    return onUnsent(conversationId, restore)
   }, [conversationId])
 
   useEffect(() => {
@@ -59,8 +67,10 @@ export function ConversationPage() {
     }
   }, [conversation])
 
-  if (error) {
-    const missing = error instanceof ApiError && error.status === 404
+  // 422: the address isn't a chat id at all, e.g. a mistyped link.
+  const missing = error instanceof ApiError && (error.status === 404 || error.status === 422)
+  // A failed background refresh keeps showing the chat that's already loaded.
+  if (error && (missing || !conversation)) {
     return (
       <div className="flex h-full flex-col">
         <PageHeader />
@@ -68,9 +78,16 @@ export function ConversationPage() {
           <MessageSquareX className="size-8 text-muted-foreground" />
           <p className="font-medium">{missing ? 'This chat no longer exists' : "Couldn't load this chat"}</p>
           <p className="text-sm text-muted-foreground">{missing ? 'It may have been deleted.' : error.message}</p>
-          <Button asChild variant="outline" className="mt-2">
-            <Link to="/">Start a new chat</Link>
-          </Button>
+          <div className="mt-2 flex gap-2">
+            {!missing && (
+              <Button variant="outline" disabled={isRefetching} onClick={() => void refetch()}>
+                {isRefetching ? 'Trying…' : 'Try again'}
+              </Button>
+            )}
+            <Button asChild variant={missing ? 'outline' : 'ghost'}>
+              <Link to="/">Start a new chat</Link>
+            </Button>
+          </div>
         </div>
       </div>
     )
@@ -114,7 +131,7 @@ export function ConversationPage() {
             onStop={() => stopStream(conversationId)}
             streaming={Boolean(stream)}
             disabled={!conversation}
-            placeholder="Ask a follow-up…"
+            placeholder={conversation?.messages.length === 0 && !stream ? 'Ask a question…' : 'Ask a follow-up…'}
             hint={
               stream ? (
                 <span>

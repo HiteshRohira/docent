@@ -18,9 +18,14 @@ class Settings(CommonSettings):
     # OpenAI reasoning models (o-series, gpt-5) take "max_completion_tokens" instead.
     llm_max_tokens_param: Literal["max_tokens", "max_completion_tokens"] = "max_tokens"
 
-    # How many earlier messages to send to the model as conversation context.
+    # How many earlier messages to send to the model as conversation context, and at most
+    # how many characters of them (older messages are dropped first).
     history_messages: int = 8
+    max_history_chars: int = 8000
     top_k: int = 6
+
+    # Spending guard for the paid model: questions per user per rolling 24 hours. 0 = off.
+    daily_question_limit: int = 200
 
     @property
     def llm_enabled(self) -> bool:

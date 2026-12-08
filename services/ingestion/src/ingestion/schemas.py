@@ -18,6 +18,7 @@ class DocumentOut(BaseModel):
     ocr_page_count: int
     unreadable_page_count: int
     error: str | None
+    retryable: bool
     created_at: datetime
     updated_at: datetime
 
@@ -40,7 +41,8 @@ class SearchHit(BaseModel):
 
 
 class SearchResponse(BaseModel):
-    # "relevant": hits matched the query. "overview": nothing matched, so these are the
-    # opening passages of the documents in scope (useful for "summarize this").
+    # "relevant": hits matched the query. "overview": a "summarize this" request, answered
+    # with passages spread across the documents. "fallback": nothing matched, so these are
+    # the same spread of passages, to show what the documents cover instead.
     mode: str
     hits: list[SearchHit]

@@ -12,6 +12,8 @@ export interface DocumentInfo {
   ocr_page_count: number
   unreadable_page_count: number
   error: string | null
+  /** False when retrying would fail the same way. */
+  retryable?: boolean
   created_at: string
   updated_at: string
 }
@@ -48,6 +50,7 @@ export interface ConversationDetail extends Conversation {
   messages: Message[]
 }
 
-export type AppConfig =
+export type AppConfig = { max_upload_mb?: number } & (
   | { auth: 'local' }
   | { auth: 'entra'; tenant_id: string; client_id: string; api_scope: string }
+)

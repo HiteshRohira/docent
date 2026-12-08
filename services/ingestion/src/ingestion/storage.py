@@ -37,3 +37,8 @@ def blob_service(settings: Settings) -> BlobServiceClient:
 
 def blob_name_for(owner_id: str, document_id: str) -> str:
     return f"{owner_id}/{document_id}.pdf"
+
+
+def ocr_cache_name(blob_name: str) -> str:
+    """Where the worker keeps a document's OCR text, so retries don't pay for OCR again."""
+    return f"{blob_name}.ocr.json"

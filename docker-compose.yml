@@ -26,6 +26,9 @@ x-ingestion-env: &ingestion-env
   EMBEDDINGS_BASE_URL: ${EMBEDDINGS_BASE_URL:-}
   EMBEDDINGS_API_KEY: ${EMBEDDINGS_API_KEY:-}
   EMBEDDINGS_MODEL: ${EMBEDDINGS_MODEL:-}
+  MAX_PDF_PAGES: ${MAX_PDF_PAGES:-300}
+  MAX_OCR_PAGES: ${MAX_OCR_PAGES:-50}
+  DAILY_UPLOAD_LIMIT: ${DAILY_UPLOAD_LIMIT:-50}
 
 services:
   postgres:
@@ -34,7 +37,7 @@ services:
       POSTGRES_USER: docent
       POSTGRES_PASSWORD: docent
       POSTGRES_DB: docent
-    ports: ["5432:5432"]
+    ports: ["127.0.0.1:5432:5432"]
     volumes: [postgres-data:/var/lib/postgresql/data]
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U docent -d docent"]
@@ -46,7 +49,7 @@ services:
     environment:
       RABBITMQ_DEFAULT_USER: docent
       RABBITMQ_DEFAULT_PASS: docent
-    ports: ["5672:5672", "15672:15672"]  # 15672: management UI
+    ports: ["127.0.0.1:5672:5672", "127.0.0.1:15672:15672"]  # 15672: management UI
     healthcheck:
       test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
       interval: 5s
@@ -55,7 +58,7 @@ services:
   azurite:
     image: mcr.microsoft.com/azure-storage/azurite:latest
     command: azurite-blob --blobHost 0.0.0.0 --loose --skipApiVersionCheck --location /data
-    ports: ["10000:10000"]
+    ports: ["127.0.0.1:10000:10000"]
     volumes: [azurite-data:/data]
 
   ingestion:
@@ -90,13 +93,14 @@ services:
       LLM_API_KEY: ${LLM_API_KEY:-}
       LLM_MODEL: ${LLM_MODEL:-}
       LLM_MAX_TOKENS_PARAM: ${LLM_MAX_TOKENS_PARAM:-max_tokens}
+      DAILY_QUESTION_LIMIT: ${DAILY_QUESTION_LIMIT:-200}
 
   gateway:
     <<: *python-service
     build: { context: ., dockerfile: docker/python.Dockerfile, args: { PACKAGE: docent-gateway } }
     image: docent-gateway
     command: ["uvicorn", "gateway.main:app", "--host", "0.0.0.0", "--port", "8000", "--proxy-headers", "--forwarded-allow-ips", "*"]
-    ports: ["8000:8000"]
+    ports: ["127.0.0.1:8000:8000"]
     environment:
       <<: *common-env
       INGESTION_URL: http://ingestion:8000
@@ -114,7 +118,7 @@ services:
     build: ./frontend
     image: docent-web
     restart: unless-stopped
-    ports: ["8080:8080"]
+    ports: ["127.0.0.1:8080:8080"]
     environment:
       GATEWAY_URL: http://gateway:8000
     depends_on: [gateway]

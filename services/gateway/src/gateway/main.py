@@ -9,6 +9,7 @@
 import asyncio
 import logging
 import re
+import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Annotated, Any
@@ -30,6 +31,12 @@ configure_logging(settings.log_level)
 log = logging.getLogger("gateway")
 authenticator = Authenticator(settings)
 HEARTBEAT_S = 15.0
+# Event streams end after this long (or when the sign-in token expires, if sooner) and the
+# browser reconnects, so a revoked user doesn't keep receiving events on an old connection.
+MAX_STREAM_S = 15 * 60
+MAX_STREAMS_PER_USER = 10
+# Chat requests are small JSON bodies; only uploads need the large limit.
+MAX_CHAT_REQUEST_BYTES = 64 * 1024
 PROXY_METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE"]
 # Only plain path segments may be forwarded: no "..", so a request can't climb out of
 # /documents or /conversations into an internal-only route on the service.
@@ -79,9 +86,11 @@ async def healthz() -> dict[str, str]:
 @app.get("/api/config")
 async def client_config() -> dict[str, Any]:
     """Public settings the web app needs before sign-in."""
+    limits = {"max_upload_mb": settings.max_upload_mb}
     if not authenticator.enabled:
-        return {"auth": "local"}
+        return {"auth": "local", **limits}
     return {
+        **limits,
         "auth": "entra",
         "tenant_id": settings.entra_tenant_id,
         "client_id": settings.entra_spa_client_id,
@@ -94,22 +103,28 @@ async def me(user: UserDep) -> dict[str, str]:
     return {"id": user.id, "name": user.name}
 
 
-def check_body_size(request: Request) -> None:
+def check_body_size(
+    request: Request, max_bytes: int, message: str = "That request is too large"
+) -> None:
     length = request.headers.get("content-length", "")
-    if length.isdigit() and int(length) > settings.max_request_mb * 1024 * 1024:
-        raise HTTPException(status.HTTP_413_CONTENT_TOO_LARGE, "That file is too large")
+    if length.isdigit() and int(length) > max_bytes:
+        raise HTTPException(status.HTTP_413_CONTENT_TOO_LARGE, message)
 
 
 @app.api_route("/api/documents{path:path}", methods=PROXY_METHODS)
 async def documents(path: str, request: Request, user: UserDep) -> Response:
-    check_body_size(request)
+    check_body_size(
+        request,
+        settings.max_request_mb * 1024 * 1024,
+        f"PDFs can be up to {settings.max_upload_mb} MB",
+    )
     url = upstream_url(settings.ingestion_url, "/documents", path)
     return await forward(request.app.state.http, request, url, user, settings.internal_token)
 
 
 @app.api_route("/api/conversations{path:path}", methods=PROXY_METHODS)
 async def conversations(path: str, request: Request, user: UserDep) -> Response:
-    check_body_size(request)
+    check_body_size(request, MAX_CHAT_REQUEST_BYTES)
     url = upstream_url(settings.chat_url, "/conversations", path)
     return await forward(request.app.state.http, request, url, user, settings.internal_token)
 
@@ -117,13 +132,19 @@ async def conversations(path: str, request: Request, user: UserDep) -> Response:
 @app.get("/api/events")
 async def events(request: Request, user: UserDep) -> StreamingResponse:
     hub: EventHub = request.app.state.events
+    if hub.subscriber_count(user.id) >= MAX_STREAMS_PER_USER:
+        raise HTTPException(status.HTTP_429_TOO_MANY_REQUESTS, "Too many open connections")
+    deadline = time.time() + MAX_STREAM_S
+    expires_at = getattr(request.state, "token_expires_at", None)
+    if expires_at is not None:
+        deadline = min(deadline, expires_at)
 
     async def stream() -> AsyncIterator[bytes]:
         async with hub.subscribe(user.id) as queue:
             yield sse_event("ready", {})
-            while True:
+            while (remaining := deadline - time.time()) > 0:
                 try:
-                    event = await asyncio.wait_for(queue.get(), timeout=HEARTBEAT_S)
+                    event = await asyncio.wait_for(queue.get(), timeout=min(HEARTBEAT_S, remaining))
                 except TimeoutError:
                     yield sse_comment()  # keeps proxies from closing an idle stream
                     continue

@@ -5,7 +5,14 @@ export function formatBytes(bytes: number): string {
 }
 
 export function displayName(filename: string): string {
-  return filename.replace(/\.pdf$/i, '')
+  return filename.replace(/\.pdf$/i, '').trim() || 'Untitled'
+}
+
+/** A file name short enough for a toast: "a-very-long-name…-end.pdf". */
+export function shortName(filename: string, max = 40): string {
+  if (filename.length <= max) return filename
+  const tail = Math.floor(max / 3)
+  return `${filename.slice(0, max - tail - 1)}…${filename.slice(-tail)}`
 }
 
 const DAY = 24 * 60 * 60 * 1000

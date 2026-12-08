@@ -1,6 +1,7 @@
 """Streaming reverse proxy from the public API to internal services."""
 
 import uuid
+from collections.abc import AsyncIterator
 from urllib.parse import quote
 
 import httpx
@@ -12,7 +13,6 @@ from docent_common.identity import (
 )
 from fastapi import Request
 from fastapi.responses import Response, StreamingResponse
-from starlette.background import BackgroundTask
 
 # Headers that describe one network hop and must not be forwarded.
 HOP_BY_HOP = {
@@ -68,9 +68,14 @@ async def forward(
             media_type="application/json",
         )
     response_headers = {k: v for k, v in response.headers.items() if k.lower() not in HOP_BY_HOP}
-    return StreamingResponse(
-        response.aiter_raw(),
-        status_code=response.status_code,
-        headers=response_headers,
-        background=BackgroundTask(response.aclose),
-    )
+
+    async def body() -> AsyncIterator[bytes]:
+        # Closing here rather than in a background task: Starlette skips background tasks
+        # when the stream fails partway, which would leak the pooled connection.
+        try:
+            async for chunk in response.aiter_raw():
+                yield chunk
+        finally:
+            await response.aclose()
+
+    return StreamingResponse(body(), status_code=response.status_code, headers=response_headers)

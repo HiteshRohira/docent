@@ -29,6 +29,8 @@ interface ComposerProps {
 }
 
 const MAX_HEIGHT = 220
+// The chat service rejects longer questions.
+const MAX_CHARS = 4000
 
 export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Composer(
   { onSend, onStop, streaming = false, disabled = false, placeholder, autoFocus, leading, hint },
@@ -36,7 +38,9 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
 ) {
   const textarea = useRef<HTMLTextAreaElement>(null)
   const [value, setValue] = useState('')
-  const canSend = value.trim().length > 0 && !disabled && !streaming
+  const length = value.trim().length
+  const tooLong = length > MAX_CHARS
+  const canSend = length > 0 && !tooLong && !disabled && !streaming
 
   const resize = useCallback(() => {
     const el = textarea.current
@@ -90,6 +94,8 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
         autoFocus={autoFocus}
         disabled={disabled}
         placeholder={placeholder ?? 'Ask anything about your documents…'}
+        aria-invalid={tooLong || undefined}
+        aria-describedby={length > MAX_CHARS - 500 ? 'composer-count' : undefined}
         onChange={(event) => setValue(event.target.value)}
         onKeyDown={(event) => {
           if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
@@ -104,7 +110,19 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
       />
       <div className="flex items-center gap-2 px-2.5 pb-2.5">
         <div className="flex min-w-0 flex-1 items-center gap-2">{leading}</div>
-        {hint && <div className="hidden text-xs text-muted-foreground sm:block">{hint}</div>}
+        {length > MAX_CHARS - 500 ? (
+          <div
+            id="composer-count"
+            aria-live="polite"
+            className={cn('text-xs tabular-nums', tooLong ? 'text-destructive' : 'text-muted-foreground')}
+          >
+            {tooLong
+              ? `${(length - MAX_CHARS).toLocaleString()} characters over the limit`
+              : `${(MAX_CHARS - length).toLocaleString()} characters left`}
+          </div>
+        ) : (
+          hint && <div className="hidden text-xs text-muted-foreground sm:block">{hint}</div>
+        )}
         <button
           type={streaming ? 'button' : 'submit'}
           onClick={streaming ? onStop : undefined}

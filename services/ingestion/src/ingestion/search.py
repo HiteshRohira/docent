@@ -9,7 +9,8 @@ import re
 import uuid
 from typing import Any
 
-from sqlalchemy import case, func, literal, select, text
+from sqlalchemy import case, func, literal, or_, select, text
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .embeddings import embed_query
@@ -41,6 +42,21 @@ def query_terms(query: str) -> list[str]:
     """Words made of letters and digits (any script) only, so user input can never inject
     tsquery operators."""
     return re.findall(r"[^\W_]+", query.lower())[:MAX_QUERY_TERMS]
+
+
+# Scripts written without spaces between words (Chinese, Japanese, Thai). Postgres full-text
+# search can't split them into words, so they're matched by overlapping character pairs.
+UNSPACED = re.compile(r"[\u0e00-\u0e7f\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]+")
+MAX_BIGRAMS = 24
+
+
+def unspaced_bigrams(query: str) -> list[str]:
+    """Overlapping two-character pieces of the unspaced runs in a query, without repeats:
+    "営業時間" -> ["営業", "業時", "時間"]. Only those characters, so nothing to escape."""
+    pieces: list[str] = []
+    for run in UNSPACED.findall(query):
+        pieces += [run] if len(run) < 2 else [run[i : i + 2] for i in range(len(run) - 1)]
+    return list(dict.fromkeys(pieces))[:MAX_BIGRAMS]
 
 
 def wants_overview(query: str) -> bool:
@@ -86,17 +102,54 @@ async def _full_text(session: AsyncSession, req: SearchRequest, limit: int) -> l
         .order_by(matched.desc(), rank.desc())
         .limit(limit)
     )
+    rows = list((await session.execute(stmt)).all())
+    if rows:
+        return rows
+    return await _unspaced(session, req, limit)
+
+
+async def _unspaced(session: AsyncSession, req: SearchRequest, limit: int) -> list[Any]:
+    """Substring match for Chinese, Japanese and Thai questions, ranked by how many of the
+    question's character pairs a passage contains."""
+    bigrams = unspaced_bigrams(req.query)
+    if not bigrams:
+        return []
+    found = [Chunk.content.contains(bigram) for bigram in bigrams]
+    matched = sum((case((cond, 1), else_=0) for cond in found), start=literal(0))
+    stmt = (
+        select(*_columns(), matched.label("score"))
+        .join(Document, Document.id == Chunk.document_id)
+        .where(*_scope(req), or_(*found))
+        .order_by(matched.desc())
+        .limit(limit)
+    )
     return list((await session.execute(stmt)).all())
 
 
-async def _vector(
-    session: AsyncSession, settings: Settings, req: SearchRequest, limit: int
-) -> list[Any]:
+async def _query_vector(settings: Settings, query: str) -> list[float] | None:
     try:
-        vector = await embed_query(settings, req.query)
+        return await embed_query(settings, query)
     except Exception:
         log.warning("Query embedding failed; using full-text search only", exc_info=True)
+        return None
+
+
+async def _vector(
+    session: AsyncSession, vector: list[float], req: SearchRequest, limit: int
+) -> list[Any]:
+    try:
+        # A savepoint, so a failure here (e.g. an older pgvector without iterative scans)
+        # leaves the transaction usable and the full-text results stand.
+        async with session.begin_nested():
+            return await _nearest(session, vector, req, limit)
+    except SQLAlchemyError:
+        log.warning("Vector search failed; using full-text search only", exc_info=True)
         return []
+
+
+async def _nearest(
+    session: AsyncSession, vector: list[float], req: SearchRequest, limit: int
+) -> list[Any]:
     # The HNSW index finds the nearest passages across all users before the owner and
     # document filters apply; iterative scans keep searching until enough rows pass them.
     await session.execute(text("SET LOCAL hnsw.iterative_scan = 'relaxed_order'"))
@@ -136,11 +189,33 @@ async def _overview(session: AsyncSession, req: SearchRequest) -> list[Any]:
         .order_by(inner.c.created_at.desc(), inner.c.page)
         .limit(500)
     )
-    rows = list((await session.execute(stmt)).all())
-    if len(rows) <= req.top_k:
-        return rows
-    step = len(rows) / req.top_k
-    return [rows[int(i * step)] for i in range(req.top_k)]
+    return spread_across_documents(list((await session.execute(stmt)).all()), req.top_k)
+
+
+def spread_across_documents(rows: list[Any], limit: int) -> list[Any]:
+    """Pick up to `limit` rows: an even spread of each document's pages, taken in turn from
+    each document so the first few already cover every document in scope."""
+    by_doc: dict[Any, list[Any]] = {}
+    for row in rows:
+        by_doc.setdefault(row.document_id, []).append(row)
+    docs = list(by_doc.values())
+    quota = [limit // len(docs) + (i < limit % len(docs)) for i in range(len(docs))] if docs else []
+    picks = []
+    for doc_rows, n in zip(docs, quota, strict=True):
+        n = min(n, len(doc_rows))
+        step = len(doc_rows) / n if n else 0
+        picks.append([doc_rows[int(i * step)] for i in range(n)])
+    # Give pages that small documents couldn't use to the larger ones.
+    spare = limit - sum(map(len, picks))
+    for doc_rows, picked in zip(docs, picks, strict=True):
+        extra = [row for row in doc_rows if row not in picked][:spare]
+        picked.extend(extra)
+        spare -= len(extra)
+        picked.sort(key=doc_rows.index)
+    out = []
+    for i in range(max(map(len, picks), default=0)):
+        out.extend(picked[i] for picked in picks if i < len(picked))
+    return out
 
 
 def _hit(row: Any, score: float) -> SearchHit:
@@ -160,10 +235,13 @@ async def search(session: AsyncSession, settings: Settings, req: SearchRequest) 
         if overview:
             return SearchResponse(mode="overview", hits=[_hit(row, 0.0) for row in overview])
 
+    # Embed the question first: the call can take a while, and the database connection
+    # shouldn't sit idle in a transaction meanwhile.
+    vector = await _query_vector(settings, req.query) if settings.embeddings_enabled else None
     candidates = req.top_k * 3
     ranked_lists = [await _full_text(session, req, candidates)]
-    if settings.embeddings_enabled:
-        ranked_lists.append(await _vector(session, settings, req, candidates))
+    if vector is not None:
+        ranked_lists.append(await _vector(session, vector, req, candidates))
 
     scores: dict[uuid.UUID, float] = {}
     rows: dict[uuid.UUID, Any] = {}
@@ -176,5 +254,6 @@ async def search(session: AsyncSession, settings: Settings, req: SearchRequest) 
         best = sorted(scores, key=scores.__getitem__, reverse=True)[: req.top_k]
         return SearchResponse(mode="relevant", hits=[_hit(rows[i], scores[i]) for i in best])
 
+    # Nothing matched: say so, but show what the documents do cover.
     overview = await _overview(session, req)
-    return SearchResponse(mode="overview", hits=[_hit(row, 0.0) for row in overview])
+    return SearchResponse(mode="fallback", hits=[_hit(row, 0.0) for row in overview])

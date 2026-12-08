@@ -53,6 +53,8 @@ function PageSkeleton({ width }: { width: number }) {
 function Viewer({ target }: { target: ViewerTarget }) {
   const { data: documents } = useDocuments()
   const doc = documents?.find((d) => d.id === target.documentId)
+  // A citation in an older chat can point at a document that was deleted since.
+  const deleted = documents !== undefined && !doc
   const pdf = usePdfBytes(target.documentId)
   // Built here, outside the suspending viewer, so react-pdf sees one stable source per file.
   const file = useMemo(() => (pdf.data ? { data: pdf.data } : null), [pdf.data])
@@ -81,7 +83,7 @@ function Viewer({ target }: { target: ViewerTarget }) {
     setTimeout(() => URL.revokeObjectURL(url), 60_000)
   }
 
-  const title = doc ? displayName(doc.filename) : 'Document'
+  const title = displayName(doc?.filename ?? target.filename ?? 'Document')
 
   return (
     <div className="flex h-full min-h-0 flex-col">
@@ -129,7 +131,12 @@ function Viewer({ target }: { target: ViewerTarget }) {
       </header>
       <div className="min-h-0 flex-1 overflow-auto bg-muted/40">
         <div ref={contentRef} className="mx-auto flex max-w-[900px] justify-center p-4 sm:p-6">
-          {pdf.isError || failed ? (
+          {deleted ? (
+            <div className="flex flex-col items-center gap-2 py-16 text-center text-sm text-muted-foreground">
+              <FileWarning className="size-6" />
+              <p>This document was deleted, so its pages can't be shown.</p>
+            </div>
+          ) : pdf.isError || failed ? (
             <div className="flex flex-col items-center gap-2 py-16 text-center text-sm text-muted-foreground">
               <FileWarning className="size-6" />
               <p>This PDF couldn't be displayed.</p>

@@ -4,6 +4,7 @@ import logging
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any
 
 import anyio
@@ -19,8 +20,8 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import selectinload
 
-from .answers import stream_answer, title_from
-from .models import DEFAULT_TITLE, Base, Conversation, Message, MessageStatus
+from .answers import stream_answer, title_from, trim_history
+from .models import DEFAULT_TITLE, Base, Conversation, Message, MessageStatus, UsageEvent
 from .schemas import (
     ConversationCreate,
     ConversationDetail,
@@ -210,6 +211,21 @@ async def send_message(
 
     async with sessions() as session:
         conversation = await owned_conversation(session, conversation_id, user)
+        if settings.daily_question_limit:
+            asked = await session.scalar(
+                select(func.count())
+                .select_from(UsageEvent)
+                .where(
+                    UsageEvent.owner_id == user.id,
+                    UsageEvent.created_at >= datetime.now(UTC) - timedelta(days=1),
+                )
+            )
+            if (asked or 0) >= settings.daily_question_limit:
+                raise HTTPException(
+                    status.HTTP_429_TOO_MANY_REQUESTS,
+                    f"You've asked {settings.daily_question_limit} questions in the last "
+                    "24 hours. Try again later.",
+                )
         earlier = (
             await session.scalars(
                 select(Message)
@@ -221,9 +237,13 @@ async def send_message(
                 .limit(settings.history_messages)
             )
         ).all()
-        history = [{"role": m.role, "content": m.content} for m in reversed(earlier)]
+        history = trim_history(
+            [{"role": m.role, "content": m.content} for m in reversed(earlier)],
+            settings.max_history_chars,
+        )
         user_message = Message(conversation_id=conversation_id, role="user", content=question)
         session.add(user_message)
+        session.add(UsageEvent(owner_id=user.id))
         if conversation.title == DEFAULT_TITLE:
             conversation.title = title_from(question)
         conversation.updated_at = func.now()

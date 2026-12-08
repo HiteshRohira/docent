@@ -1,5 +1,6 @@
 import type { AccountInfo } from '@azure/msal-browser'
 import type { AppConfig } from './types'
+import { flushPendingDeletes } from './undo'
 
 export type AuthState =
   | { mode: 'local' }
@@ -50,18 +51,29 @@ export async function initAuth(config: AppConfig): Promise<AuthState> {
   if (account) msal.setActiveAccount(account)
   const scopes = [config.api_scope]
 
-  tokenGetter = async () => {
+  // Several requests start at once on page load; share one token lookup between them, and
+  // never start a second sign-in redirect while one is under way.
+  let inFlight: Promise<string | null> | null = null
+  let redirecting = false
+  const getToken = async (): Promise<string | null> => {
     const active = msal.getActiveAccount()
     if (!active) return null
     try {
       const { accessToken } = await msal.acquireTokenSilent({ scopes, account: active })
       return accessToken
     } catch (error) {
-      if (error instanceof InteractionRequiredAuthError) {
+      if (error instanceof InteractionRequiredAuthError && !redirecting) {
+        redirecting = true
         await msal.acquireTokenRedirect({ scopes, account: active })
       }
       throw error
     }
+  }
+  tokenGetter = () => {
+    inFlight ??= getToken().finally(() => {
+      inFlight = null
+    })
+    return inFlight
   }
 
   return {
@@ -69,6 +81,9 @@ export async function initAuth(config: AppConfig): Promise<AuthState> {
     account,
     error,
     signIn: () => msal.loginRedirect({ scopes, prompt: 'select_account' }),
-    signOut: () => msal.logoutRedirect({ account: msal.getActiveAccount() ?? undefined }),
+    signOut: () => {
+      flushPendingDeletes()
+      return msal.logoutRedirect({ account: msal.getActiveAccount() ?? undefined })
+    },
   }
 }

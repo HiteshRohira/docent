@@ -2,7 +2,7 @@ import { useQueryClient } from '@tanstack/react-query'
 import { FileText, Sparkles, Upload } from 'lucide-react'
 import { motion } from 'motion/react'
 import { useEffect, useRef, useState } from 'react'
-import { useNavigate } from 'react-router'
+import { useLocation, useNavigate } from 'react-router'
 import { toast } from 'sonner'
 import { BrandMark } from '@/components/brand'
 import { Composer, type ComposerHandle } from '@/components/chat/composer'
@@ -18,7 +18,7 @@ import { isTyping } from '@/lib/keys'
 const SUGGESTIONS = [
   'Summarize the key points',
   'What are the important dates and deadlines?',
-  'What should a new employee know first?',
+  'What should I know first?',
 ]
 
 const SAMPLE_URL = '/samples/contoso-employee-handbook.pdf'
@@ -81,11 +81,26 @@ export function NewChatPage() {
   const queryClient = useQueryClient()
   const navigate = useNavigate()
   const composer = useRef<ComposerHandle>(null)
-  const { data: documents, isPending } = useDocuments()
+  const { data: documents, isPending, isError, refetch, isRefetching } = useDocuments()
   const uploads = usePendingUploads()
-  const [scope, setScope] = useState<string[]>([])
+  // "Ask about this document" opens this page scoped to that document. Nothing is saved
+  // until the first question, so backing out leaves no empty chat behind.
+  const location = useLocation()
+  const requestedScope = (location.state as { scope?: string[] } | null)?.scope
+  const [scope, setScope] = useState<string[]>(() => requestedScope ?? [])
+  const [scopeFrom, setScopeFrom] = useState(location.key)
+  if (scopeFrom !== location.key) {
+    setScopeFrom(location.key)
+    setScope(requestedScope ?? [])
+  }
+  // E.g. after "Ask about this document", the next step is typing the question.
+  useEffect(() => {
+    composer.current?.focus()
+  }, [location.key])
   const [starting, setStarting] = useState(false)
-  const hasDocuments = (documents?.length ?? 0) > 0 || uploads.length > 0
+  // Unknown while the list can't load: don't claim the library is empty.
+  const hasDocuments = (documents?.length ?? 0) > 0 || uploads.length > 0 || (isError && !documents)
+  const empty = !isPending && !hasDocuments
   const hasReady = documents?.some((d) => d.status === 'ready') ?? false
 
   // Decided once per mount, so content that appears a moment later still gets the intro.
@@ -136,7 +151,15 @@ export function NewChatPage() {
             </p>
           </motion.div>
 
-          {!isPending && !hasDocuments && (
+          {isError && !documents && (
+            <div role="alert" className="mb-4 flex items-center justify-between gap-3 rounded-xl border bg-card px-4 py-3 text-sm">
+              <span className="text-muted-foreground">Couldn&apos;t load your documents.</span>
+              <Button size="sm" variant="outline" disabled={isRefetching} onClick={() => void refetch()}>
+                {isRefetching ? 'Trying…' : 'Try again'}
+              </Button>
+            </div>
+          )}
+          {empty && (
             <motion.div {...enter(intro, 0.05)} className="mb-4">
               <EmptyLibrary />
             </motion.div>
@@ -147,10 +170,8 @@ export function NewChatPage() {
               ref={composer}
               autoFocus
               onSend={(text) => void start(text)}
-              disabled={starting || (!isPending && !hasDocuments)}
-              placeholder={
-                !isPending && !hasDocuments ? 'Add a PDF to start asking questions' : undefined
-              }
+              disabled={starting || empty}
+              placeholder={empty ? 'Add a PDF to start asking questions' : undefined}
               leading={hasDocuments ? <ScopePicker value={scope} onChange={setScope} /> : null}
             />
             {hasReady && (

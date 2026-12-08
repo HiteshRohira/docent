@@ -2,7 +2,12 @@ import { ApiError, errorMessage } from './api'
 import { authHeaders } from './auth'
 import type { DocumentInfo } from './types'
 
-export const MAX_UPLOAD_MB = 50
+/** The server's PDF size limit, from /api/config. */
+export let MAX_UPLOAD_MB = 50
+
+export function setMaxUploadMb(mb: number | undefined): void {
+  if (mb && mb > 0) MAX_UPLOAD_MB = mb
+}
 
 export function isPdf(file: File): boolean {
   return file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf')

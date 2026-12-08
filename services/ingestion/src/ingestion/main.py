@@ -17,29 +17,38 @@ from docent_common.logs import configure_logging
 from fastapi import Depends, FastAPI, HTTPException, Request, UploadFile, status
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import StreamingResponse
-from sqlalchemy import or_, select, update
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .broker import PROCESS_DOCUMENT_TASK, celery_app, document_event, publish_event
-from .models import Base, Document, DocumentStatus
+from .models import Base, Document, DocumentStatus, UsageEvent
 from .pdf_text import looks_like_pdf
 from .schemas import DocumentOut, SearchRequest, SearchResponse
 from .search import search
 from .settings import get_settings
-from .storage import async_blob_service, blob_name_for
+from .storage import async_blob_service, blob_name_for, ocr_cache_name
 
 settings = get_settings()
 configure_logging(settings.log_level)
 log = logging.getLogger("ingestion")
 # A queued or processing document with no progress for this long is treated as stuck
-# (lost job, crashed worker) and can be retried.
-STUCK_AFTER = timedelta(minutes=15)
+# (lost job, crashed worker) and can be retried. Longer than the worker's 16-minute hard
+# time limit, so a retry never races a job that is still running.
+STUCK_AFTER = timedelta(minutes=20)
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     engine = create_engine(settings.database_url, entra_auth=settings.database_entra_auth)
-    await ensure_schema(engine, Base.metadata, extensions=("vector",))
+    await ensure_schema(
+        engine,
+        Base.metadata,
+        extensions=("vector",),
+        upgrades=(
+            "ALTER TABLE ingestion.documents "
+            "ADD COLUMN IF NOT EXISTS retryable boolean NOT NULL DEFAULT true",
+        ),
+    )
     blobs = async_blob_service(settings)
     container = blobs.get_container_client(settings.blob_container)
     try:
@@ -68,10 +77,22 @@ async def get_session(request: Request) -> AsyncIterator[AsyncSession]:
 SessionDep = Annotated[AsyncSession, Depends(get_session)]
 
 
-def clean_filename(name: str | None) -> str:
-    name = (name or "").replace("\\", "/").rsplit("/", 1)[-1]
-    name = re.sub(r"[\x00-\x1f\x7f]", "", name).strip() or "document.pdf"
-    return name[:200]
+def clean_filename(name: str | None, limit: int = 200) -> str:
+    """A safe display name: no control characters or path separators, a readable stem, and
+    the .pdf extension kept when the name is shortened."""
+    name = re.sub(r"[\x00-\x1f\x7f]", "", (name or "").replace("\\", "/")).strip()
+    # Some API clients send a path; keep its last part, unless that would leave nothing.
+    name = next((part.strip() for part in reversed(name.split("/")) if part.strip()), "")
+    stem, dot, ext = name.rpartition(".")
+    if not dot:
+        stem, ext = name, ""
+    if not stem.strip(" ."):
+        stem = "Untitled"
+    ext = ext.lower() if ext.lower() == "pdf" else ext
+    suffix = f".{ext}" if ext else ""
+    if len(stem) + len(suffix) > limit:
+        stem = stem[: limit - len(suffix) - 1].rstrip() + "…"
+    return stem + suffix
 
 
 async def owned_document(session: AsyncSession, document_id: uuid.UUID, user: User) -> Document:
@@ -119,6 +140,21 @@ async def healthz() -> dict[str, str]:
 
 @app.post("/documents", status_code=status.HTTP_201_CREATED)
 async def upload_document(file: UploadFile, user: UserDep, session: SessionDep) -> DocumentOut:
+    if settings.daily_upload_limit:
+        recent = await session.scalar(
+            select(func.count())
+            .select_from(UsageEvent)
+            .where(
+                UsageEvent.owner_id == user.id,
+                UsageEvent.created_at >= datetime.now(UTC) - timedelta(days=1),
+            )
+        )
+        if (recent or 0) >= settings.daily_upload_limit:
+            raise HTTPException(
+                status.HTTP_429_TOO_MANY_REQUESTS,
+                f"You've uploaded {settings.daily_upload_limit} PDFs in the last 24 hours. "
+                "Try again later.",
+            )
     max_bytes = settings.max_upload_mb * 1024 * 1024
     data = await file.read(max_bytes + 1)
     if len(data) > max_bytes:
@@ -145,6 +181,7 @@ async def upload_document(file: UploadFile, user: UserDep, session: SessionDep) 
         status=DocumentStatus.QUEUED,
     )
     session.add(doc)
+    session.add(UsageEvent(owner_id=user.id))
     try:
         await session.commit()
     except Exception:
@@ -181,7 +218,11 @@ async def download_document(
         media_type="application/pdf",
         headers={
             "Content-Length": str(downloader.size),
-            "Content-Disposition": f"inline; filename*=UTF-8''{quote(doc.filename)}",
+            # The web app reads the bytes itself; as a direct link it's a download, and the
+            # headers keep a crafted upload from ever running in the app's origin.
+            "Content-Disposition": f"attachment; filename*=UTF-8''{quote(doc.filename)}",
+            "Content-Security-Policy": "default-src 'none'; sandbox",
+            "X-Content-Type-Options": "nosniff",
             "Cache-Control": "private, max-age=3600",
         },
     )
@@ -198,7 +239,7 @@ async def retry_document(document_id: uuid.UUID, user: UserDep, session: Session
             Document.id == document_id,
             Document.owner_id == user.id,
             or_(
-                Document.status == DocumentStatus.FAILED,
+                (Document.status == DocumentStatus.FAILED) & Document.retryable,
                 Document.status.in_([DocumentStatus.QUEUED, DocumentStatus.PROCESSING])
                 & (Document.updated_at < stuck_before),
             ),
@@ -209,7 +250,9 @@ async def retry_document(document_id: uuid.UUID, user: UserDep, session: Session
     )
     if claimed is None:
         raise HTTPException(
-            status.HTTP_409_CONFLICT, "Only failed or stalled documents can be retried"
+            status.HTTP_409_CONFLICT,
+            "Only stalled documents, or ones that failed for a reason that may pass, can be "
+            "retried",
         )
     await session.commit()
     return await enqueue(session, claimed)
@@ -222,6 +265,7 @@ async def delete_document(document_id: uuid.UUID, user: UserDep, session: Sessio
     await session.delete(doc)  # passages go with it (ON DELETE CASCADE)
     await session.commit()
     await delete_blob_quietly(blob_name)
+    await delete_blob_quietly(ocr_cache_name(blob_name))
     await announce(
         user.id,
         {"type": "document.deleted", "owner_id": user.id, "document_id": str(document_id)},

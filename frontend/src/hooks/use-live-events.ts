@@ -1,6 +1,6 @@
 import { useQueryClient } from '@tanstack/react-query'
 import { useEffect } from 'react'
-import { apiFetch } from '@/lib/api'
+import { ApiError, apiFetch } from '@/lib/api'
 import { readEvents } from '@/lib/sse'
 import type { DocumentInfo } from '@/lib/types'
 import { documentsKey, removeDocument, upsertDocument } from './use-documents'
@@ -34,8 +34,10 @@ export function useLiveEvents() {
               removeDocument(queryClient, (data as { document_id: string }).document_id)
             }
           }
-        } catch {
+        } catch (error) {
           if (stopped) return
+          // Missing permission (403) won't fix itself; stop instead of retrying forever.
+          if (error instanceof ApiError && error.status === 403) return
         }
         if (stopped) return
         const delay = Math.min(1000 * 2 ** attempt, 15000) * (0.75 + Math.random() * 0.5)

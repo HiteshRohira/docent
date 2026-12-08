@@ -4,6 +4,7 @@ from datetime import datetime
 
 from pgvector.sqlalchemy import Vector
 from sqlalchemy import (
+    Boolean,
     Computed,
     DateTime,
     Float,
@@ -55,6 +56,8 @@ class Document(Base):
     # Processing runs started since the last upload or retry. A PDF that keeps crashing the
     # worker is redelivered by RabbitMQ; this counter stops it after MAX_ATTEMPTS.
     attempts: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    # False when the failure will repeat (password-protected, too many pages, not a PDF).
+    retryable: Mapped[bool] = mapped_column(Boolean, default=True, server_default="true")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
@@ -90,3 +93,15 @@ class Chunk(Base):
             postgresql_ops={"embedding": "vector_cosine_ops"},
         ),
     )
+
+
+class UsageEvent(Base):
+    """One row per upload or question, for the daily limits. Kept apart from the documents
+    and messages themselves, so deleting those doesn't give the allowance back."""
+
+    __tablename__ = "usage_events"
+    __table_args__ = (Index("ix_usage_events_owner_created", "owner_id", "created_at"),)
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    owner_id: Mapped[str] = mapped_column(String(128))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
